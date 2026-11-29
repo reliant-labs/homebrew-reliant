@@ -1,9 +1,9 @@
 cask "reliant" do
   arch arm: "arm64", intel: "x64"
 
-  version "1.9.0"
-  sha256 arm:   "8de3a82f97adb847213d9a7793b9b0ebe0c002bdd596bcbd038b109dc4f8b4b7",
-         intel: "93a2a174f9a32e25de25b006dd1b48a6e2ec92d1ebbde3013aed200f31eb1773"
+  version "1.36.0"
+  sha256 arm:   "a4373da4c11909317e62328f31343e44e7dba016009fd012ac642bbdecde4fe4",
+         intel: "55b79b361425d5da6586eb4491d3364ef7309b5237bfe3ae76e5523949575411"
 
   url "https://downloads.reliantlabs.io/Reliant-#{version}-mac-#{arch}.dmg"
   name "Reliant"
