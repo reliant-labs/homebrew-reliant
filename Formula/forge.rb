@@ -10,23 +10,23 @@ class Forge < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/reliant-labs/forge/releases/download/v1.1.0/forge_darwin_arm64.tar.gz"
-      sha256 "d51b43e87d3f88be87e0322bd385bc109a24992f59700b5530d2a225d9c1fbc6"
+      url "https://github.com/reliant-labs/forge/releases/download/v1.18.0/forge_darwin_arm64.tar.gz"
+      sha256 "1ed133a3d1023ba4520d2a613c75865c5fa1fafac08c2805f71d4da7295628ab"
     end
     on_intel do
-      url "https://github.com/reliant-labs/forge/releases/download/v1.1.0/forge_darwin_amd64.tar.gz"
-      sha256 "1eef647f177a95ec4431aaafcef0460e00578ed2215e16fa6f0846f3da317fde"
+      url "https://github.com/reliant-labs/forge/releases/download/v1.18.0/forge_darwin_amd64.tar.gz"
+      sha256 "bfa3fb11a7716d4187d6b4039112c27d7b850992ca6061492c2c380d995b616a"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/reliant-labs/forge/releases/download/v1.1.0/forge_linux_arm64.tar.gz"
-      sha256 "cd8381e3368890fc25f2ac41d7cbe5b5cc31d4f0bd57eba96bc60289d4135fb4"
+      url "https://github.com/reliant-labs/forge/releases/download/v1.18.0/forge_linux_arm64.tar.gz"
+      sha256 "42a67705ed8779b98f73bff4696193e160ed868ff0f0fb51651844f73d62a9c2"
     end
     on_intel do
-      url "https://github.com/reliant-labs/forge/releases/download/v1.1.0/forge_linux_amd64.tar.gz"
-      sha256 "8cb85764fb4b36cd9309df8ab2215b2048ebc236798f4ea6de554f4e97b11dc0"
+      url "https://github.com/reliant-labs/forge/releases/download/v1.18.0/forge_linux_amd64.tar.gz"
+      sha256 "3a1c970ee957804b81ad4e0fe2aaa428de42c111d782f743f0ef3e5c70b2da94"
     end
   end
 
