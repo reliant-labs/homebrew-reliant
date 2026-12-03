@@ -115,6 +115,11 @@ if [ -n "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].numb
   echo "a pull request for $BRANCH is already open; its branch was updated"
 else
   gh pr create --base main --head "$BRANCH" --title "$SUBJECT" \
-    --body "Automated bump to $VERSION. It passed the tap's verification gate in $RUN_URL, but could not be pushed to main automatically, so it needs an approving review."
+    --body "Automated bump to $VERSION. It passed the tap's verification gate in $RUN_URL, but could not be pushed to main automatically, so it needs an approving review. A newer bump closes this one (.github/scripts/supersede.sh)."
+fi
+# With auto-merge on, one approval is the whole human step: the pull request
+# lands itself once approved, rather than waiting for someone to come back.
+if ! out="$(gh pr merge "$BRANCH" --auto --squash 2>&1)"; then
+  echo "::warning::could not enable auto-merge on the $BRANCH pull request (is \"Allow auto-merge\" on in the tap's settings?): $out"
 fi
 [ -z "$push_error" ]

@@ -157,6 +157,24 @@ jobs:
           DEPLOY_KEY_CONFIGURED: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY != '' }}
         run: .github/scripts/publish.sh formula "$VERSION" "forge $VERSION"
 
+  supersede:
+    # After publish, so a fallback pull request it just opened is the newest
+    # and the ones it replaces are closed. Runs on every trigger, the 30-minute
+    # schedule included, so pull requests a human merged past get cleaned up.
+    needs: [resolve, verify-macos, publish]
+    if: always() && !(github.event_name == 'workflow_dispatch' && inputs.dry_run)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # delete the closed pull requests' branches
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Close the automated formula pull requests that can no longer land
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/supersede.sh formula
+
   staleness:
     needs: [resolve, verify-macos, publish]
     if: always() && !(github.event_name == 'workflow_dispatch' && inputs.dry_run)
@@ -174,4 +192,7 @@ jobs:
           git fetch --quiet origin main
           HAVE="$(.github/scripts/tap-version.sh formula origin/main || true)"
           read -r LATEST PUBLISHED_AT < <(gh api repos/reliant-labs/forge/releases/latest --jq '"\(.tag_name) \(.published_at)"')
-          .github/scripts/staleness.sh forge "$HAVE" "${LATEST#v}" "$PUBLISHED_AT" "$STALE_AFTER_HOURS"
+          # The clock starts at the first release the formula is missing, not
+          # at the latest one (several ship a day).
+          BEHIND_SINCE="$(.github/scripts/behind-since.sh reliant-labs/forge "$HAVE")"
+          .github/scripts/staleness.sh forge "$HAVE" "${LATEST#v}" "${BEHIND_SINCE:-$PUBLISHED_AT}" "$STALE_AFTER_HOURS"

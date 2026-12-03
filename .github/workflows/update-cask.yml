@@ -176,6 +176,24 @@ jobs:
           DEPLOY_KEY_CONFIGURED: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY != '' }}
         run: .github/scripts/publish.sh cask "$VERSION" "reliant $VERSION"
 
+  supersede:
+    # After publish, so a fallback pull request it just opened is the newest
+    # and the ones it replaces are closed. Runs on every trigger, the 30-minute
+    # schedule included, so pull requests a human merged past get cleaned up.
+    needs: [resolve, publish]
+    if: always() && !(github.event_name == 'workflow_dispatch' && inputs.dry_run)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # delete the closed pull requests' branches
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Close the automated cask pull requests that can no longer land
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/supersede.sh cask
+
   staleness:
     needs: [resolve, publish]
     if: always() && !(github.event_name == 'workflow_dispatch' && inputs.dry_run)
@@ -200,4 +218,8 @@ jobs:
             echo "::notice::latest-mac.yml names '$LATEST', which is not published to Homebrew"
             exit 0
           fi
-          .github/scripts/staleness.sh Reliant "$HAVE" "$LATEST" "$RELEASED_AT" "$STALE_AFTER_HOURS"
+          # The clock starts at the first release the cask is missing, not at
+          # the latest one (several ship a day). The manifest knows only the
+          # latest, so the GitHub releases date the first missed one.
+          BEHIND_SINCE="$(.github/scripts/behind-since.sh reliant-labs/reliant "$HAVE")"
+          .github/scripts/staleness.sh Reliant "$HAVE" "$LATEST" "${BEHIND_SINCE:-$RELEASED_AT}" "$STALE_AFTER_HOURS"
