@@ -1,0 +1,80 @@
+# Fails, loudly, when this tap installs an older Reliant or forge than the
+# latest GitHub release, for longer than DRIFT_AFTER_HOURS.
+#
+# WHY A SEPARATE WORKFLOW. The update workflows' own `staleness` jobs check the
+# tap after each run, against the source those workflows publish from
+# (latest-mac.yml for the cask). An alarm that shares its failure modes with
+# what it watches stays silent when they fail together: a workflow that no
+# longer parses or no longer triggers, a schedule GitHub disabled, a release
+# manifest that was never uploaded. This one runs on its own schedule, reads
+# only `main` and the GitHub releases of each product, and depends on nothing
+# else in this tap but the scripts it shares (tap-version.sh, behind-since.sh,
+# staleness.sh).
+#
+# From 2026-11-06 to 2026-12-03 the cask stayed at Reliant 1.9.0 while releases
+# reached 1.52.2, and the formula at forge 1.1.0 while forge reached 1.30.1,
+# with 79 bump pull requests open and nothing failing: a new user's
+# `brew install --cask reliant` got a month-old app that could not run current
+# projects.
+#
+# WHAT IT DOES. For each package: behind for more than DRIFT_AFTER_HOURS,
+# counted from the first release the tap is missing (not the latest one, which
+# is nearly always younger than any threshold: several ship a day), fails
+# the job and opens the issue "<package> on Homebrew is behind its GitHub
+# release" (commented once per release it falls further behind); caught up
+# closes it. A notification of the failing scheduled run goes to whoever last
+# edited this workflow's cron, so the issue is the durable signal.
+name: Homebrew drift check
+
+on:
+  schedule:
+    - cron: "41 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: drift-check
+  cancel-in-progress: false
+
+env:
+  DRIFT_AFTER_HOURS: "6"
+
+jobs:
+  reliant:
+    name: Casks/reliant.rb vs reliant-labs/reliant's latest release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Compare the cask on main with the latest Reliant release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch --quiet origin main
+          HAVE="$(.github/scripts/tap-version.sh cask origin/main || true)"
+          read -r LATEST PUBLISHED_AT < <(gh api repos/reliant-labs/reliant/releases/latest --jq '"\(.tag_name) \(.published_at)"')
+          BEHIND_SINCE="$(.github/scripts/behind-since.sh reliant-labs/reliant "$HAVE")"
+          echo "the cask on main installs Reliant ${HAVE:-(unreadable)}; the latest release is $LATEST; behind since ${BEHIND_SINCE:-(not behind)}"
+          .github/scripts/staleness.sh Reliant "$HAVE" "${LATEST#v}" "${BEHIND_SINCE:-$PUBLISHED_AT}" "$DRIFT_AFTER_HOURS" \
+            "Reliant on Homebrew is behind its GitHub release"
+
+  forge:
+    name: Formula/forge.rb vs reliant-labs/forge's latest release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Compare the formula on main with the latest forge release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch --quiet origin main
+          HAVE="$(.github/scripts/tap-version.sh formula origin/main || true)"
+          read -r LATEST PUBLISHED_AT < <(gh api repos/reliant-labs/forge/releases/latest --jq '"\(.tag_name) \(.published_at)"')
+          BEHIND_SINCE="$(.github/scripts/behind-since.sh reliant-labs/forge "$HAVE")"
+          echo "the formula on main installs forge ${HAVE:-(unreadable)}; the latest release is $LATEST; behind since ${BEHIND_SINCE:-(not behind)}"
+          .github/scripts/staleness.sh forge "$HAVE" "${LATEST#v}" "${BEHIND_SINCE:-$PUBLISHED_AT}" "$DRIFT_AFTER_HOURS" \
+            "forge on Homebrew is behind its GitHub release"
