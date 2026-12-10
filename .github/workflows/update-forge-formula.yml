@@ -7,26 +7,34 @@
 #   gh api repos/reliant-labs/homebrew-reliant/contents/.github/workflows/update-forge-formula.yml  # check first
 #   cp docs/installers/update-forge-formula.yml <tap>/.github/workflows/
 #
-# Triggered by scripts/release-forge.sh ("forge-release-published"), or by hand
-# with a version. Opens a PR against the tap's main; like the Reliant cask PR, the
-# tap's ruleset requires a human approval, so the formula bump is not self-merging.
+# Triggered by forge's scripts/release-forge.sh ("forge-release-published"), by
+# the hourly schedule (which catches a lost dispatch), or by hand with a
+# version. It renders Formula/forge.rb, validates it, and lands it on main with
+# no human step (.github/scripts/land.sh). dry_run validates and lands nothing.
 name: Update forge formula
 
 on:
   repository_dispatch:
     types: [forge-release-published]
+  schedule:
+    - cron: "23 * * * *"
   workflow_dispatch:
     inputs:
       version:
-        description: "forge version to update to (e.g., 0.1.46)"
-        required: true
+        description: "forge version to update to (e.g., 1.34.0); empty means the latest release"
+        required: false
         type: string
+      dry_run:
+        description: "Validate only; land nothing"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
   pull-requests: write
 
-# Two dispatches (a release and a hand re-run) must not race on one branch.
+# Two runs (a release and the schedule) must not race on one branch.
 concurrency:
   group: update-forge-formula
   cancel-in-progress: false
@@ -40,18 +48,31 @@ jobs:
       - name: Resolve version
         id: version
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_VERSION: ${{ github.event.inputs.version }}
           PAYLOAD_VERSION: ${{ github.event.client_payload.version }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
         run: |
           VERSION="${INPUT_VERSION:-$PAYLOAD_VERSION}"
+          if [ -z "$VERSION" ]; then
+            VERSION="$(gh api repos/reliant-labs/forge/releases/latest --jq .tag_name)"
+          fi
           VERSION="${VERSION#v}"
           if ! echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
             echo "::error::version must look like X.Y.Z (got: '$VERSION'); prereleases are not published to Homebrew"
             exit 1
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          # Never downgrade, and skip the work when main already has it.
+          ON_MAIN="$(grep -m1 -oE '/download/v[0-9]+\.[0-9]+\.[0-9]+/' Formula/forge.rb | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true)"
+          if [ "$DRY_RUN" != "true" ] && [ -n "$ON_MAIN" ] &&
+            [ "$(printf '%s\n%s\n' "$ON_MAIN" "$VERSION" | sort -V | tail -n1)" = "$ON_MAIN" ]; then
+            echo "main installs forge $ON_MAIN, not older than $VERSION; nothing to do"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Render Formula/forge.rb
+        if: steps.version.outputs.skip != 'true'
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
@@ -66,53 +87,51 @@ jobs:
           rm render.sh checksums.txt
           cat Formula/forge.rb
 
-      - name: Install, test and audit the rendered formula
+      - name: Validate the rendered formula
+        if: steps.version.outputs.skip != 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          # ubuntu-latest ships Homebrew but does NOT put it on PATH: without
-          # this, `brew` is "command not found" and no formula PR ever opens.
+          # ubuntu-latest ships Homebrew but does NOT put it on PATH.
           eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
           export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ANALYTICS=1
           # Tap this checkout, then overlay the freshly rendered formula: the
-          # clone `brew tap` makes holds only what is committed, and
-          # Formula/forge.rb is not committed until the step below.
+          # clone `brew tap` makes holds only what is committed.
           brew tap reliant-labs/reliant "$GITHUB_WORKSPACE"
           TAP_DIR="$(brew --repository reliant-labs/reliant)"
-          mkdir -p "$TAP_DIR/Formula"
           cp Formula/forge.rb "$TAP_DIR/Formula/forge.rb"
           # Homebrew 7 refuses to load a formula from a tap nobody trusted;
           # an older brew has no `trust` command and no such check.
           brew trust --formula reliant-labs/reliant/forge 2>/dev/null || true
-          # The gate: a formula that cannot install the release's linux
-          # archive and pass its own `forge version` test never reaches a PR.
+          # The gate: every step must pass, or nothing lands.
+          brew style "$TAP_DIR/Formula/forge.rb"
+          # --online fetches every url, so each archive is reachable.
+          brew audit --strict --online --formula reliant-labs/reliant/forge
+          # Installing checks the linux archive against its sha256.
           brew install --formula reliant-labs/reliant/forge
           brew test reliant-labs/reliant/forge
-          # Advisory: a style finding is not a reason to withhold a release
-          # (the renderer at an older tag may predate an audit fix).
-          brew audit --strict --online --formula reliant-labs/reliant/forge ||
-            echo "::warning::brew audit --strict reported problems in Formula/forge.rb (see above)"
+          got="$(brew info --json=v2 reliant-labs/reliant/forge | jq -r '.formulae[0].versions.stable')"
+          if [ "$got" != "$VERSION" ]; then
+            echo "::error::Homebrew reads the formula as forge $got, not $VERSION"
+            exit 1
+          fi
 
-      - name: Open pull request
+      - name: Mint the Reliant App's token
+        id: app
+        if: steps.version.outputs.skip != 'true' && github.event.inputs.dry_run != 'true' && vars.RELIANT_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELIANT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELIANT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Land on main
+        if: steps.version.outputs.skip != 'true' && github.event.inputs.dry_run != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
           VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          BRANCH="update-forge-${VERSION}"
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          if git diff --quiet -- Formula/forge.rb && git ls-files --error-unmatch Formula/forge.rb >/dev/null 2>&1; then
-            echo "Formula/forge.rb already at ${VERSION}; nothing to do"
-            exit 0
-          fi
-          git checkout -b "$BRANCH"
-          git add Formula/forge.rb
-          git commit -m "Update forge to ${VERSION}"
-          # A re-run for the same version replaces its branch rather than
-          # failing on a non-fast-forward push.
-          git push --force -u origin "$BRANCH"
-          if [ -n "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number')" ]; then
-            echo "a pull request for ${BRANCH} is already open; its branch was updated"
-            exit 0
-          fi
-          gh pr create --base main \
-            --title "Update forge to ${VERSION}" \
-            --body "Automated update of the forge formula to ${VERSION}, rendered from the v${VERSION} release's checksums.txt by scripts/render-homebrew-formula.sh, and installed and tested on ubuntu-latest before this PR was opened."
+        run: bash .github/scripts/land.sh Formula/forge.rb forge "$VERSION"

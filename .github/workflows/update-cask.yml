@@ -1,21 +1,34 @@
+# Triggered by reliant's release.yml ("release-published"), by the hourly
+# schedule (which catches a lost dispatch), or by hand. It rewrites
+# Casks/reliant.rb, validates it, and lands it on main with no human step
+# (.github/scripts/land.sh). dry_run validates and lands nothing.
 name: Update Cask
 
 on:
-  # Trigger via repository dispatch from main reliant repo
   repository_dispatch:
     types: [release-published]
-
-  # Allow manual trigger
+  schedule:
+    - cron: "53 * * * *"
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to update to (e.g., 0.2.5)"
+        description: "Version to update to (e.g., 1.55.0); empty means the latest release"
         required: false
         type: string
+      dry_run:
+        description: "Validate only; land nothing"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
   pull-requests: write
+
+# Two runs (a release and the schedule) must not race on one branch.
+concurrency:
+  group: update-cask
+  cancel-in-progress: false
 
 jobs:
   update-cask:
@@ -26,25 +39,32 @@ jobs:
 
       - name: Get version
         id: version
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          PAYLOAD_VERSION: ${{ github.event.client_payload.version }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
         run: |
-          if [ -n "${{ github.event.inputs.version }}" ]; then
-            VERSION="${{ github.event.inputs.version }}"
-          elif [ -n "${{ github.event.client_payload.version }}" ]; then
-            VERSION="${{ github.event.client_payload.version }}"
-          else
-            # Fetch from latest-mac.yml
-            VERSION=$(curl -s https://downloads.reliantlabs.io/latest-mac.yml | grep 'version:' | head -1 | awk '{print $2}')
+          VERSION="${INPUT_VERSION:-$PAYLOAD_VERSION}"
+          if [ -z "$VERSION" ]; then
+            VERSION=$(curl -fsS https://downloads.reliantlabs.io/latest-mac.yml | grep 'version:' | head -1 | awk '{print $2}')
           fi
-
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          VERSION="${VERSION#v}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Updating to version: $VERSION"
 
-          # Check for pre-release versions (rc, alpha, beta, pre)
-          if [[ "$VERSION" =~ (rc|alpha|beta|pre|RC|Alpha|Beta|Pre) ]]; then
-            echo "::notice::Skipping pre-release version: $VERSION"
-            echo "skip=true" >> $GITHUB_OUTPUT
-          else
-            echo "skip=false" >> $GITHUB_OUTPUT
+          # Prereleases (rc, alpha, beta, pre) are not published to Homebrew.
+          if ! echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::notice::Skipping version that is not X.Y.Z: $VERSION"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Never downgrade, and skip the downloads when main already has it.
+          ON_MAIN="$(grep -m1 -oE 'version "[^"]+"' Casks/reliant.rb | cut -d'"' -f2)"
+          if [ "$DRY_RUN" != "true" ] && [ -n "$ON_MAIN" ] &&
+            [ "$(printf '%s\n%s\n' "$ON_MAIN" "$VERSION" | sort -V | tail -n1)" = "$ON_MAIN" ]; then
+            echo "main installs Reliant $ON_MAIN, not older than $VERSION; nothing to do"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Download and calculate SHA256
@@ -52,42 +72,17 @@ jobs:
         id: sha256
         run: |
           VERSION="${{ steps.version.outputs.version }}"
-          
-          # Download with retry, timeout, and progress
-          download_with_retry() {
-            local url="$1"
-            local output="$2"
-            local max_attempts=3
-            local attempt=1
-            
-            while [ $attempt -le $max_attempts ]; do
-              echo "Downloading $output (attempt $attempt/$max_attempts)..."
-              if curl -fL --retry 3 --retry-delay 5 --connect-timeout 30 --max-time 600 \
-                   --progress-bar "$url" -o "$output"; then
-                echo "Download successful!"
-                return 0
-              fi
-              echo "Download failed, retrying..."
-              attempt=$((attempt + 1))
-              sleep 5
-            done
-            
-            echo "Download failed after $max_attempts attempts"
-            return 1
-          }
-
-          download_with_retry "https://downloads.reliantlabs.io/Reliant-${VERSION}-mac-arm64.dmg" "arm64.dmg"
+          # Fails the run when either DMG is unreachable.
+          for arch in arm64 x64; do
+            curl -fL --retry 3 --retry-delay 5 --connect-timeout 30 --max-time 600 \
+              --no-progress-meter "https://downloads.reliantlabs.io/Reliant-${VERSION}-mac-${arch}.dmg" -o "$arch.dmg"
+          done
           SHA_ARM64=$(shasum -a 256 arm64.dmg | awk '{print $1}')
-          echo "arm64 SHA256: $SHA_ARM64"
-
-          download_with_retry "https://downloads.reliantlabs.io/Reliant-${VERSION}-mac-x64.dmg" "x64.dmg"
           SHA_X64=$(shasum -a 256 x64.dmg | awk '{print $1}')
+          echo "arm64 SHA256: $SHA_ARM64"
           echo "x64 SHA256: $SHA_X64"
-
-          echo "sha_arm64=$SHA_ARM64" >> $GITHUB_OUTPUT
-          echo "sha_x64=$SHA_X64" >> $GITHUB_OUTPUT
-
-          # Clean up downloaded files
+          echo "sha_arm64=$SHA_ARM64" >> "$GITHUB_OUTPUT"
+          echo "sha_x64=$SHA_X64" >> "$GITHUB_OUTPUT"
           rm -f arm64.dmg x64.dmg
 
       - name: Update cask file
@@ -97,13 +92,8 @@ jobs:
           SHA_ARM64="${{ steps.sha256.outputs.sha_arm64 }}"
           SHA_X64="${{ steps.sha256.outputs.sha_x64 }}"
 
-          # Update version
           sed -i '' "s/version \".*\"/version \"${VERSION}\"/" Casks/reliant.rb
-
-          # Update SHA256 for arm64
           sed -i '' "s/sha256 arm:   \".*\"/sha256 arm:   \"${SHA_ARM64}\"/" Casks/reliant.rb
-
-          # Update SHA256 for intel
           # Anchored to the indented continuation line of the sha256 stanza.
           # A bare `intel: "..."` also matches the cask's opening
           #     arch arm: "arm64", intel: "x64"
@@ -115,43 +105,52 @@ jobs:
           echo "Updated cask file:"
           cat Casks/reliant.rb
 
-      - name: Verify cask
-        if: steps.version.outputs.skip != 'true'
-        run: |
-          # Tap this repo locally to use cask name instead of path
-          brew tap reliant-labs/reliant .
-          brew audit --cask reliant || true
-
-      - name: Create Pull Request
+      - name: Validate the cask
         if: steps.version.outputs.skip != 'true'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+          SHA_ARM64: ${{ steps.sha256.outputs.sha_arm64 }}
+          SHA_X64: ${{ steps.sha256.outputs.sha_x64 }}
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
-          SHA_ARM64="${{ steps.sha256.outputs.sha_arm64 }}"
-          SHA_X64="${{ steps.sha256.outputs.sha_x64 }}"
-          BRANCH="update-reliant-${VERSION}"
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ANALYTICS=1
+          # The edit hit exactly the lines it meant to.
+          grep -qF 'arch arm: "arm64", intel: "x64"' Casks/reliant.rb
+          grep -qF "sha256 arm:   \"${SHA_ARM64}\"," Casks/reliant.rb
+          grep -qF "intel: \"${SHA_X64}\"" Casks/reliant.rb
+          # Tap this checkout, then overlay the edited cask: the clone
+          # `brew tap` makes holds only what is committed.
+          brew tap reliant-labs/reliant "$GITHUB_WORKSPACE"
+          TAP_DIR="$(brew --repository reliant-labs/reliant)"
+          cp Casks/reliant.rb "$TAP_DIR/Casks/reliant.rb"
+          brew trust --cask reliant-labs/reliant/reliant 2>/dev/null || true
+          # The gate: every step must pass, or nothing lands.
+          brew style "$TAP_DIR/Casks/reliant.rb"
+          # --online fetches the url, so the DMG is reachable.
+          brew audit --cask --strict --online reliant-labs/reliant/reliant
+          # Downloads this runner's DMG through the cask and checks its sha256.
+          brew fetch --cask --force reliant-labs/reliant/reliant
+          got="$(brew info --json=v2 --cask reliant-labs/reliant/reliant | jq -r '.casks[0].version')"
+          if [ "$got" != "$VERSION" ]; then
+            echo "::error::Homebrew reads the cask as Reliant $got, not $VERSION"
+            exit 1
+          fi
 
-          # Configure git
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+      - name: Mint the Reliant App's token
+        id: app
+        if: steps.version.outputs.skip != 'true' && github.event.inputs.dry_run != 'true' && vars.RELIANT_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELIANT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELIANT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
 
-          # Create branch, commit, and push
-          git checkout -b "$BRANCH"
-          git add Casks/reliant.rb
-          git commit -m "Update Reliant to ${VERSION}"
-          git push -u origin "$BRANCH"
-
-          # Create PR using gh CLI
-          gh pr create \
-            --title "Update Reliant to ${VERSION}" \
-            --body "Automated update of Reliant cask to version ${VERSION}.
-
-          **Checksums:**
-          - arm64: \`${SHA_ARM64}\`
-          - x64: \`${SHA_X64}\`
-
-          **Download URLs:**
-          - [arm64 DMG](https://downloads.reliantlabs.io/Reliant-${VERSION}-mac-arm64.dmg)
-          - [x64 DMG](https://downloads.reliantlabs.io/Reliant-${VERSION}-mac-x64.dmg)" \
-            --base main
+      - name: Land on main
+        if: steps.version.outputs.skip != 'true' && github.event.inputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: bash .github/scripts/land.sh Casks/reliant.rb Reliant "$VERSION"

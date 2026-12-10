@@ -19,7 +19,6 @@ cask "reliant" do
   depends_on macos: :monterey
 
   app "Reliant.app"
-
   binary "Reliant.app/Contents/Resources/server/mac-#{arch}/reliant-backend", target: "reliant"
 
   uninstall quit: "com.reliantlabs.reliant"

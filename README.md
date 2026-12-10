@@ -29,6 +29,10 @@ forge version
 
 `Formula/forge.rb` is rendered from each forge release's `checksums.txt` by the `Update forge formula` workflow.
 
+## How releases land
+
+Each Reliant and forge release dispatches `Update Cask` / `Update forge formula`, which also run hourly to catch a lost dispatch. Each validates the new cask or formula (`brew style`, `brew audit --strict --online`, the checksums against the downloaded artifacts; the formula is also installed and tested), opens a pull request as `github-actions[bot]`, and the Reliant GitHub App approves and squash-merges it (`.github/scripts/land.sh`). Older bump pull requests for the same package are closed as superseded. No human step; a pull request a human opens still needs a human review.
+
 ## Updating
 
 ```bash
